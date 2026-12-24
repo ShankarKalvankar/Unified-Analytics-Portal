@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
-import { FileText, LayoutDashboard, MessageSquareText, Laptop, Bot, BrainCircuit, ShieldCheck, UserCog, Network, House, LogOut, Menu, Lock } from 'lucide-react';
+import { FileText, LayoutDashboard, MessageSquareText, Laptop, Bot, BrainCircuit, UserCog, House, LogOut, Menu, Lock } from 'lucide-react';
 import { api, post, session } from './api.js';
 import { Page } from './ui.jsx';
 import { OICL_LOGO, AURIONPRO_LOGO } from './brand.js';
 import Login from './pages/Login.jsx'; import Home from './pages/Home.jsx';
 import { Reports, Report, Dashboards } from './pages/Bi.jsx'; import { Nlq, Analytics } from './pages/Explore.jsx';
-import { Agents, AiWorkbench, AiSecurity } from './pages/Ai.jsx'; import { Access, Solution } from './pages/Admin.jsx';
+import { Agents, AiWorkbench } from './pages/Ai.jsx'; import { Access } from './pages/Admin.jsx';
 
-export const ICONS = { reports: FileText, dashboards: LayoutDashboard, nlq: MessageSquareText, analytics: Laptop, agents: Bot, aiworkbench: BrainCircuit, aisecurity: ShieldCheck, access: UserCog, solution: Network };
-const PAGES = { reports: Reports, dashboards: Dashboards, nlq: Nlq, analytics: Analytics, agents: Agents, aiworkbench: AiWorkbench, aisecurity: AiSecurity, access: Access, solution: Solution };
+export const ICONS = { reports: FileText, dashboards: LayoutDashboard, nlq: MessageSquareText, analytics: Laptop, agents: Bot, aiworkbench: BrainCircuit, access: UserCog };
+const PAGES = { reports: Reports, dashboards: Dashboards, nlq: Nlq, analytics: Analytics, agents: Agents, aiworkbench: AiWorkbench, access: Access };
 export const Brand = () => <span className="brand">{OICL_LOGO && <img src={OICL_LOGO} alt="The Oriental Insurance Company Limited" />}<b>OICL</b><span>Unified Analytics Portal</span></span>;
 export const By = () => <span className="by">Delivered by {AURIONPRO_LOGO ? <img src={AURIONPRO_LOGO} alt="Aurionpro" /> : <b>Aurionpro</b>}</span>;
 const readHash = () => window.location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);

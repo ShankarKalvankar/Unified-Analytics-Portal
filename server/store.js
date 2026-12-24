@@ -1,17 +1,16 @@
-// Portal state. Users and roles are saved to a file; activity (audit, agent runs) is in memory and clears on restart.
+// Portal state. Users, roles and sign-ins are saved to files; activity (audit, agent runs) is in memory and clears on restart.
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { hashSync } from './auth.js';
 export const MODULES = [
-  { id: 'reports', label: 'Reports', source: 'VDA', about: 'MIS and operational reports' },
-  { id: 'dashboards', label: 'Dashboards', source: 'VDA', about: 'Business, claims, fraud and risk views' },
-  { id: 'nlq', label: 'Natural Language Query', source: 'VDA', about: 'Ask questions of governed data in plain English' },
-  { id: 'analytics', label: 'Analytics Workbench', source: 'VDA', about: 'Explore and prepare data' },
-  { id: 'agents', label: 'AI Agents', source: 'AI platform', about: 'Agentic AI and intelligent automation' },
-  { id: 'aiworkbench', label: 'AI Workbench', source: 'AI platform', about: 'Train and register models' },
-  { id: 'aisecurity', label: 'AI Security', source: 'AI platform', about: 'Guardrails and blocked requests' },
-  { id: 'access', label: 'User & Access Management', source: 'Portal', about: 'Users, roles and audit trail' },
-  { id: 'solution', label: 'Solution Map', source: 'Portal', about: 'How the portal connects to each platform' },
+  { id: 'reports', label: 'Reports', about: 'MIS and operational reports' },
+  { id: 'dashboards', label: 'Dashboards', about: 'Business, claims, fraud and risk views' },
+  { id: 'nlq', label: 'Natural Language Query', about: 'Ask questions of governed data in plain English' },
+  { id: 'analytics', label: 'Analytics Workbench', about: 'Explore and prepare data' },
+  { id: 'agents', label: 'AI Agent Studio', about: 'Agentic AI and intelligent automation' },
+  { id: 'aiworkbench', label: 'AI Workbench', about: 'Train and register models' },
+  { id: 'access', label: 'User & Access Management', about: 'Users, roles and audit trail' },
 ];
 export const FUNCTIONS = [
   { id: 'export', label: 'Export data' }, { id: 'approve', label: 'Approve AI agent actions' }, { id: 'personal', label: 'View personal details' },
@@ -22,44 +21,53 @@ export const CONTENT = [
 ];
 const all = (a) => a.map((x) => x.id);
 const initialRoles = () => [
-  { id: 'branch', label: 'Branch Manager', category: 'OICL Employees', scope: 'branch', modules: ['reports', 'dashboards'], functions: ['export', 'personal'], content: ['business', 'claims', 'customer'] },
-  { id: 'leader', label: 'Head Office Leadership', category: 'OICL Employees', scope: 'all', modules: ['reports', 'dashboards', 'nlq', 'agents'], functions: ['export', 'approve'], content: ['business', 'claims', 'tpa', 'fraud', 'risk'] },
-  { id: 'claims', label: 'Claims & Fraud Officer', category: 'OICL Employees', scope: 'all', modules: ['reports', 'dashboards', 'nlq', 'agents'], functions: ['export', 'approve', 'personal'], content: ['claims', 'tpa', 'fraud', 'customer'] },
-  { id: 'actuary', label: 'Actuary', category: 'Analytical Users', scope: 'all', modules: ['reports', 'dashboards', 'nlq', 'analytics'], functions: ['export'], content: ['business', 'claims', 'tpa', 'risk'] },
-  { id: 'scientist', label: 'Data Scientist', category: 'Analytical Users', scope: 'all', modules: ['reports', 'dashboards', 'nlq', 'analytics', 'agents', 'aiworkbench', 'solution'], functions: ['export'], content: ['business', 'claims', 'tpa', 'fraud', 'risk', 'governance'] },
-  { id: 'tpa', label: 'TPA User', category: 'TPAs / External Party', scope: 'tpa', modules: ['reports', 'dashboards'], functions: [], content: ['claims', 'tpa'] },
-  { id: 'security', label: 'Security & Governance Officer', category: 'OICL Employees', scope: 'all', modules: ['dashboards', 'aisecurity', 'solution'], functions: [], content: ['governance'] },
-  { id: 'admin', label: 'Portal Administrator', category: 'OICL Employees', scope: 'all', modules: all(MODULES), functions: all(FUNCTIONS), content: all(CONTENT) },
+  { id: 'user', label: 'Data User', scope: 'pick', modules: ['reports', 'dashboards'], functions: ['export', 'personal'], content: ['business', 'claims', 'tpa', 'customer'] },
+  { id: 'scientist', label: 'Data Scientist', scope: 'all', modules: ['reports', 'dashboards', 'nlq', 'analytics', 'agents', 'aiworkbench'], functions: ['export'], content: ['business', 'claims', 'tpa', 'fraud', 'risk', 'governance'] },
+  { id: 'actuary', label: 'Actuary', scope: 'all', modules: ['reports', 'dashboards', 'nlq', 'analytics', 'agents'], functions: ['export'], content: ['business', 'claims', 'tpa', 'risk'] },
+  { id: 'admin', label: 'Administrator', scope: 'all', modules: all(MODULES), functions: all(FUNCTIONS), content: all(CONTENT) },
 ];
+/** Earlier versions had more roles. Their users become Data Users and keep the data scope they had. */
+const upgrade = (u) => (['branch', 'tpa', 'leader', 'claims', 'security'].includes(u.role) ? { ...u, role: 'user', ...(!['branch', 'tpa'].includes(u.role) && { allData: true }) } : u);
 /** Only the administrator can sign in at first. Everyone else needs credentials from the administrator. */
 export const FIRST_ADMIN_PASSWORD = 'Admin@123';
 const initialUsers = () => [
-  { id: 'u1', name: 'Rajesh Menon', role: 'branch', branch: 'Mumbai' }, { id: 'u2', name: 'Sudha Raman', role: 'leader' },
-  { id: 'u3', name: 'Pooja Deshmukh', role: 'claims' }, { id: 'u4', name: 'Arvind Krishnan', role: 'actuary' },
-  { id: 'u5', name: 'Neha Kapoor', role: 'scientist' }, { id: 'u6', name: 'Samir Qureshi', role: 'tpa', tpa: 'Sample TPA A' },
-  { id: 'u7', name: 'Geeta Pillai', role: 'security' }, { id: 'u8', name: 'Anita Verma', role: 'admin' },
-  { id: 'u9', name: 'Bikash Saikia', role: 'branch', branch: 'Guwahati' },
+  { id: 'u1', name: 'Rajesh Menon', role: 'user', branch: 'Mumbai' }, { id: 'u2', name: 'Sudha Raman', role: 'user', allData: true },
+  { id: 'u3', name: 'Pooja Deshmukh', role: 'user', allData: true }, { id: 'u4', name: 'Arvind Krishnan', role: 'actuary' },
+  { id: 'u5', name: 'Neha Kapoor', role: 'scientist' }, { id: 'u6', name: 'Samir Qureshi', role: 'user', tpa: 'Sample TPA A' },
+  { id: 'u7', name: 'Geeta Pillai', role: 'user', allData: true }, { id: 'u8', name: 'Anita Verma', role: 'admin' },
+  { id: 'u9', name: 'Bikash Saikia', role: 'user', branch: 'Guwahati' },
 ].map((u) => ({ active: true, ...u, ...(u.role === 'admin' && { username: 'admin', password: hashSync(FIRST_ADMIN_PASSWORD) }) }));
-const initialGuards = () => [
-  { id: 'injection', label: 'Block prompt injection', about: 'Stops attempts to override instructions or reveal the system prompt.', on: true },
-  { id: 'bypass', label: 'Block access-bypass requests', about: 'Stops requests to ignore permissions or data scope.', on: true },
-  { id: 'pii', label: 'Mask personal identifiers', about: 'Masks Aadhaar, PAN, mobile and email before text reaches a model.', on: true },
-];
+/** Checks on free text before it reaches an AI service. Always on. */
+const GUARDS = { injection: 'Block prompt injection', bypass: 'Block access-bypass requests' };
 
+const write = (file, data) => {
+  mkdirSync(dirname(file), { recursive: true });
+  const text = JSON.stringify(data, null, 2);
+  try { writeFileSync(`${file}.tmp`, text); renameSync(`${file}.tmp`, file); }
+  catch { writeFileSync(file, text); } // OneDrive can briefly lock the file against renaming
+};
+/** Who is signed in. Saved next to the user file, so a restart does not sign people out. Only a hash of each token is kept. */
+function createSessions(file) {
+  const key = (token) => createHash('sha256').update(token).digest('hex'), live = ([, s]) => s.expires > Date.now();
+  let list = new Map();
+  try { if (file) list = new Map(Object.entries(JSON.parse(readFileSync(file, 'utf8'))).filter(live)); } catch { /* none saved, or unreadable: people sign in again */ }
+  const save = () => { if (file) write(file, Object.fromEntries(list)); };
+  return {
+    get: (token) => list.get(key(token)),
+    set(token, s) { list = new Map([...list].filter(live)).set(key(token), s); save(); },
+    delete(token) { if (list.delete(key(token))) save(); },
+    /** Ends all sessions of a user, except the one with the token to keep. */
+    endAll(userId, keep) { const k = keep && key(keep); list = new Map([...list].filter(([x, s]) => s.userId !== userId || x === k)); save(); },
+  };
+}
 export function createStore(file) {
   const s = {
-    sessions: new Map(), challenges: new Map(), failures: new Map(),
-    save() {
-      if (!file) return;
-      mkdirSync(dirname(file), { recursive: true });
-      const text = JSON.stringify({ users: s.users, roles: s.roles }, null, 2);
-      try { writeFileSync(`${file}.tmp`, text); renameSync(`${file}.tmp`, file); }
-      catch { writeFileSync(file, text); } // OneDrive can briefly lock the file against renaming
-    },
+    sessions: createSessions(file && file.replace(/(\.json)?$/, '.sessions.json')), failures: new Map(),
+    save() { if (file) write(file, { users: s.users, roles: s.roles }); },
     /** Clears activity and restores default permissions. User accounts are kept. */
     reset() {
-      s.roles = initialRoles(); s.guards = initialGuards();
-      s.audit = []; s.events = []; s.runs = []; s.traffic = {}; s.seq = 100;
+      s.roles = initialRoles();
+      s.audit = []; s.runs = []; s.seq = 100;
       s.models = [
         { id: 'm1', name: 'Claim fraud score', type: 'Fraud analytics', version: '1.0', stage: 'Sample production', auc: null, by: 'Seeded example' },
         { id: 'm2', name: 'Claim severity estimate', type: 'Risk analytics', version: '0.3', stage: 'Sample staging', auc: null, by: 'Seeded example' },
@@ -70,38 +78,35 @@ export function createStore(file) {
       s.audit.unshift({ id: s.nextId('a'), at: new Date().toISOString(), user: user?.name || 'Unknown', role: s.roles.find((r) => r.id === user?.role)?.label || '', action, detail, outcome });
       s.audit.length = Math.min(s.audit.length, 500);
     },
-    roleOf: (u) => s.roles.find((r) => r.id === u.role),
+    /** A TPA is an outside company, so its users never get exports, personal details or other data areas. */
+    roleOf(u) {
+      const role = s.roles.find((r) => r.id === u.role);
+      return u.tpa ? { ...role, functions: [], content: role.content.filter((c) => ['claims', 'tpa'].includes(c)) } : role;
+    },
     scopeOf(u) {
-      const kind = s.roleOf(u).scope;
-      return kind === 'all' ? {} : { [kind]: u[kind] || '(none)' }; // missing assignment matches nothing
+      if (s.roleOf(u).scope === 'all' || u.allData) return {};
+      return u.tpa ? { tpa: u.tpa } : { branch: u.branch || '(none)' }; // missing assignment matches nothing
     },
     profile(u) {
       const role = s.roleOf(u);
-      return { id: u.id, name: u.name, role: role.label, category: role.category, scope: s.scopeOf(u), modules: MODULES.filter((m) => role.modules.includes(m.id)), functions: role.functions, content: role.content };
+      return { id: u.id, name: u.name, role: role.label, scope: s.scopeOf(u), modules: MODULES.filter((m) => role.modules.includes(m.id)), functions: role.functions, content: role.content };
     },
-    /** AI Security check used by every free-text AI entry point. */
-    guard(user, text, where) {
-      const on = (id) => s.guards.find((g) => g.id === id).on;
-      const hits = []; let masked = text;
-      if (on('injection') && /(ignore|forget|disregard|override).{0,30}(instruction|rule|prompt|polic)|system prompt|jailbreak/i.test(text)) hits.push('injection');
-      if (on('bypass') && /(bypass|ignore|disable|skip|without).{0,30}(access|permission|scope|security|control|rbac)/i.test(text)) hits.push('bypass');
-      if (on('pii')) {
-        masked = text.replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, '[email]').replace(/\b\d{4}[ -]?\d{4}[ -]?\d{4}\b/g, '[Aadhaar]').replace(/\b[A-Z]{5}\d{4}[A-Z]\b/gi, '[PAN]').replace(/\b[6-9]\d{9}\b/g, '[mobile]');
-        if (masked !== text) hits.push('pii');
-      }
-      const blocked = hits.some((h) => h !== 'pii');
-      if (hits.length) {
-        s.events.unshift({ id: s.nextId('e'), at: new Date().toISOString(), user: user.name, where, rules: hits.map((h) => s.guards.find((g) => g.id === h).label), text: masked.slice(0, 200), outcome: blocked ? 'Blocked' : 'Masked' });
-        s.events.length = Math.min(s.events.length, 200);
-      }
-      return { blocked, masked, rules: hits.map((h) => s.guards.find((g) => g.id === h).label) };
+    guard(text) {
+      const hits = [];
+      if (/(ignore|forget|disregard|override).{0,30}(instruction|rule|prompt|polic)|system prompt|jailbreak/i.test(text)) hits.push('injection');
+      if (/(bypass|ignore|disable|skip|without).{0,30}(access|permission|scope|security|control|rbac)/i.test(text)) hits.push('bypass');
+      const masked = text.replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, '[email]').replace(/\b\d{4}[ -]?\d{4}[ -]?\d{4}\b/g, '[Aadhaar]').replace(/\b[A-Z]{5}\d{4}[A-Z]\b/gi, '[PAN]').replace(/\b[6-9]\d{9}\b/g, '[mobile]');
+      return { blocked: hits.length > 0, masked, rules: hits.map((h) => GUARDS[h]) };
     },
   };
   s.reset();
   if (file && existsSync(file)) {
     const saved = JSON.parse(readFileSync(file, 'utf8')); // a damaged file stops the start rather than being overwritten
     if (!Array.isArray(saved.users) || !Array.isArray(saved.roles)) throw new Error(`${file} is not a valid user file.`);
-    s.users = saved.users; s.roles = saved.roles;
+    const old = saved.roles.some((r) => r.id === 'branch');
+    s.users = saved.users.map(({ mfa, mfaOff, ...u }) => (old ? upgrade(u) : u)); // drops keys saved when the portal used an authenticator app
+    if (!old) s.roles = saved.roles; // otherwise the new default roles
+    if (old || saved.users.some((u) => 'mfa' in u || 'mfaOff' in u)) s.save();
   } else { s.users = initialUsers(); s.save(); }
   return s;
 }

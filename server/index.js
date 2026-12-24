@@ -6,4 +6,6 @@ const dataFile = process.env.PORTAL_DATA || fileURLToPath(new URL('../data/acces
 createApp({ dataFile }).listen(port, '127.0.0.1', (err) => {
   if (err) { console.error(`Could not start on port ${port}: ${err.message}`); process.exit(1); }
   console.log(`OICL Unified Analytics Portal demo: http://localhost:${port}`);
+  process.send?.('ready');
 });
+process.on('disconnect', () => process.exit()); // the npm start window was closed

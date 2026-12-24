@@ -5,18 +5,17 @@
   "type": "module",
   "scripts": {
     "build": "vite build client",
-    "start": "node server/index.js",
-    "demo": "npm run build && npm start",
+    "start": "node scripts/start.js",
+    "stop": "node scripts/stop.js",
+    "demo": "npm start",
     "dev:api": "node --watch server/index.js",
     "dev:web": "vite client",
-    "reset-mfa": "node server/reset-mfa.js",
     "test": "node --test test/*.test.js"
   },
   "dependencies": {
     "@fontsource/poppins": "^5.3.1",
     "express": "^5.3.0",
     "lucide-react": "^1.96.0",
-    "qrcode": "^1.5.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },

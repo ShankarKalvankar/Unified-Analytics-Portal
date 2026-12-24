@@ -1,15 +1,12 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../server/app.js';
 import { createStore } from '../server/store.js';
-import { codeAt, matchStep } from '../server/mfa.js';
-let server, base, clock = Date.now();
-const keys = {}; // authenticator secrets, as each user's phone would hold them
-const code = (username) => codeAt(keys[username], Math.floor(clock / 30000));
-before(async () => { await new Promise((ok) => { server = createApp({ now: () => clock }).listen(0, '127.0.0.1', ok); }); base = `http://127.0.0.1:${server.address().port}/api`;
+let server, base;
+before(async () => { await new Promise((ok) => { server = createApp().listen(0, '127.0.0.1', ok); }); base = `http://127.0.0.1:${server.address().port}/api`;
   // The administrator creates everyone's credentials, as in real use.
   const a = await signIn('admin', 'Admin@123');
   await Promise.all(['u1', 'u2', 'u3', 'u4', 'u5', 'u6', 'u7'].map((id) => call(a, `/admin/users/${id}`, 'PATCH', { username: id + '.test', password: PW })));
@@ -21,16 +18,9 @@ const call = async (token, path, method = 'GET', body) => {
   return { status: r.status, d };
 };
 const PW = 'Portal-test-1';
-const start = async (username, password) => (await call('', '/auth/login', 'POST', { username, password })).d;
-const verify = (challenge, c) => call('', '/auth/verify', 'POST', { challenge, code: c });
-const signIn = async (username, password) => {
-  const d = await start(username, password); if (d.token || !d.challenge) return d.token;
-  if (d.setup) keys[username] = d.setup.key.replace(/ /g, '');
-  clock += 30000; // each code works once, so move to the next one
-  return (await verify(d.challenge, code(username))).d.token;
-};
+const signIn = async (username, password) => (await call('', '/auth/login', 'POST', { username, password })).d.token;
 const login = async (id) => { const t = await (id === 'u8' ? signIn('admin', 'Admin@123') : signIn(`${id}.test`, PW)); assert.ok(t, `${id} signs in`); return t; };
-const ROUTES = { reports: '/vda/reports', dashboards: '/vda/dashboards', analytics: '/vda/workbench', agents: '/ai/agents', aiworkbench: '/ai/workbench', aisecurity: '/ai/security', access: '/admin', solution: '/solution' };
+const ROUTES = { reports: '/vda/reports', dashboards: '/vda/dashboards', analytics: '/vda/workbench', agents: '/ai/agents', aiworkbench: '/ai/workbench', access: '/admin' };
 
 test('requests without a session are refused', async () => { for (const p of Object.values(ROUTES)) assert.equal((await call('', p)).status, 401); });
 test('each role reaches exactly its assigned modules', async () => {
@@ -74,26 +64,28 @@ test('NLQ answers, admits what it does not know, and respects guardrails', async
   assert.equal((await q('fraud alerts by branch')).denied, true);
 });
 test('data areas apply to NLQ and the workbench', async () => {
-  const c = await login('u3');
+  const c = await login('u6'), admin = await login('u8'); // a TPA has claims data but no business data
+  await call(admin, '/admin/roles/user', 'PATCH', { kind: 'modules', item: 'nlq', on: true });
   assert.equal((await call(c, '/vda/nlq', 'POST', { question: 'premium by branch' })).d.denied, true);
   assert.equal((await call(c, '/vda/nlq', 'POST', { question: 'open claims by branch' })).d.understood, true);
+  await call(admin, '/admin/roles/user', 'PATCH', { kind: 'modules', item: 'nlq', on: false });
   const a = await login('u4');
   assert.equal((await call(a, '/vda/workbench/query', 'POST', { by: 'branch', measure: 'fraudAlerts' })).status, 400);
 });
 test('permission changes and deactivation apply to live sessions', async () => {
   const a = await login('u8'), b = await login('u1');
   assert.equal((await call(b, '/vda/nlq', 'POST', { question: 'premium' })).status, 403);
-  await call(a, '/admin/roles/branch', 'PATCH', { kind: 'modules', item: 'nlq', on: true });
+  await call(a, '/admin/roles/user', 'PATCH', { kind: 'modules', item: 'nlq', on: true });
   assert.equal((await call(b, '/vda/nlq', 'POST', { question: 'premium by month' })).status, 200);
   assert.match((await call(b, '/vda/nlq', 'POST', { question: 'premium in Delhi' })).d.answer, /outside your data scope/);
   await call(a, '/admin/users/u1', 'PATCH', { active: false });
   assert.equal((await call(b, '/me')).status, 401);
   assert.equal((await call(a, '/admin/roles/admin', 'PATCH', { kind: 'modules', item: 'access', on: false })).status, 400);
   assert.ok((await call(a, '/admin')).d.audit.some((x) => x.outcome === 'Denied'));
-  await call(a, '/admin/reset', 'POST'); await call(a, '/admin/users/u1', 'PATCH', { active: true });
+  await call(a, '/admin/roles/user', 'PATCH', { kind: 'modules', item: 'nlq', on: false }); await call(a, '/admin/users/u1', 'PATCH', { active: true });
 });
 test('agents run, and only approvers can decide once', async () => {
-  const c = await login('u3'), l = await login('u5');
+  const c = await login('u8'), l = await login('u4');
   for (const x of (await call(c, '/ai/agents')).d.agents) assert.equal((await call(c, `/ai/agents/${x.id}/run`, 'POST')).status, 200, x.id);
   const run = (await call(c, '/ai/agents/fraud/run', 'POST')).d;
   assert.equal((await call(l, `/ai/runs/${run.id}/decision`, 'POST', { approve: true })).status, 403);
@@ -125,7 +117,6 @@ test('only the administrator creates accounts, and wrong details are refused', a
   assert.equal((await call(t, '/me')).status, 401); assert.equal(await signIn('new.person', nu.password), undefined);
   assert.ok(await signIn('new.person', 'Changed-123'));
   await call(a, `/admin/users/${id}`, 'PATCH', { active: false }); assert.equal(await signIn('new.person', 'Changed-123'), undefined);
-  assert.equal((await call('', '/auth/verify', 'POST', { challenge: 'made-up', code: '123456' })).status, 401);
   assert.ok(!JSON.stringify((await call(a, '/admin')).d).includes('Changed-123'));
 });
 test('five wrong passwords lock the account until the administrator resets it', async () => {
@@ -142,44 +133,24 @@ test('accounts survive a restart and passwords are not readable in the file', ()
     assert.equal(createStore(file).users[0].name, 'Kept'); assert.ok(!readFileSync(file, 'utf8').includes('Admin@123'));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
-test('authenticator codes match the published RFC 6238 values', () => {
-  const secret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
-  for (const [s, c] of [[59, '287082'], [1111111109, '081804'], [1234567890, '005924'], [20000000000, '353130']]) assert.equal(codeAt(secret, Math.floor(s / 30)), c);
-  assert.equal(matchStep(secret, codeAt(secret, 100), 102 * 30000), null); assert.equal(matchStep(secret, codeAt(secret, 101), 102 * 30000), 101);
-});
-test('MFA: setup, wrong and reused codes, reset and off switch', async () => {
-  const a = await login('u8'), name = 'mfa.user';
-  const made = (await call(a, '/admin/users', 'POST', { name: 'Mfa User', role: 'actuary', username: name, password: PW })).d, id = made.users.find((u) => u.username === name).id;
-  const state = async () => (await call(a, '/admin')).d.users.find((u) => u.id === id).mfa;
-  const s = await start(name, PW); assert.match(s.setup.qr, /^data:image\/svg/); assert.equal(s.token, undefined);
-  const other = await start(name, PW);
-  keys[name] = s.setup.key.replace(/ /g, ''); const bad = code(name) === '123456' ? '654321' : '123456';
-  assert.equal((await verify(s.challenge, bad)).status, 400); assert.deepEqual(await state(), { on: true, linked: false });
-  const done = (await verify(s.challenge, code(name))).d; assert.deepEqual(Object.keys(done), ['token', 'user']); assert.equal((await call(done.token, '/me')).status, 200);
-  assert.deepEqual(await state(), { on: true, linked: true });
-  assert.equal((await verify(other.challenge, codeAt(other.setup.key.replace(/ /g, ''), Math.floor(clock / 30000)))).status, 401); // a second setup cannot replace the phone
-  const again = await start(name, PW); assert.equal(again.setup, undefined);
-  assert.equal((await verify(again.challenge, code(name))).status, 400); // same code twice
-  assert.ok(await signIn(name, PW));
-  const l = await start(name, PW); for (let i = 0; i < 5; i++) assert.equal((await verify(l.challenge, bad)).status, 400);
-  clock += 30000; assert.equal((await verify(l.challenge, code(name))).status, 429);
-  assert.equal((await call('', '/auth/login', 'POST', { username: name, password: PW })).status, 429);
-  assert.ok(!JSON.stringify((await call(a, '/admin')).d).includes(keys[name]));
-  await call(a, `/admin/users/${id}/mfa`, 'POST', { reset: true }); assert.equal((await call(done.token, '/me')).status, 401);
-  assert.ok((await start(name, PW)).setup);
-  await call(a, `/admin/users/${id}/mfa`, 'POST', { on: false }); const off = await start(name, PW); assert.ok(off.token);
-  await call(a, `/admin/users/${id}/mfa`, 'POST', { on: true }); assert.equal((await call(off.token, '/me')).status, 401); assert.ok((await start(name, PW)).setup);
-  assert.equal((await call(await login('u2'), `/admin/users/${id}/mfa`, 'POST', { on: false })).status, 403);
+test('login needs only the username and password, and old authenticator keys are dropped', async () => {
+  const r = await call('', '/auth/login', 'POST', { username: 'admin', password: 'Admin@123' }); assert.deepEqual(Object.keys(r.d), ['token', 'user']);
+  assert.ok(!('mfa' in (await call(r.d.token, '/admin')).d.users[0]));
+  const dir = mkdtempSync(join(tmpdir(), 'oicl-')), file = join(dir, 'access.json');
+  try {
+    const s = createStore(file); Object.assign(s.users[0], { mfa: { secret: 'OLDKEY' }, mfaOff: false }); s.save(); createStore(file).save();
+    assert.ok(!/OLDKEY|mfa/.test(readFileSync(file, 'utf8')));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('an administrator can edit a user, and a refused edit changes nothing', async () => {
   const a = await login('u8'), url = '/admin/users/', get = async (id) => (await call(a, '/admin')).d.users.find((u) => u.id === id);
   const id = (await call(a, '/admin/users', 'POST', { name: 'Edit Me', role: 'actuary', username: 'edit.me', password: PW })).d.users.find((u) => u.username === 'edit.me').id, t = await signIn('edit.me', PW);
-  assert.equal((await call(a, url + id, 'PATCH', { name: 'Edited', username: 'Edited.User', role: 'branch', place: 'Delhi' })).status, 200);
-  const me = (await call(t, '/me')).d; assert.deepEqual([me.name, me.role, me.scope.branch], ['Edited', 'Branch Manager', 'Delhi']); // applies while signed in
-  assert.equal(await signIn('edit.me', PW), undefined); keys['edited.user'] = keys['edit.me']; assert.ok(await signIn('edited.user', PW)); // same password and phone
-  for (const bad of [{ name: 'X', username: 'admin' }, { name: 'X', username: 'a b' }, { name: ' ' }, { name: 'X', role: 'nope' }, { name: 'X', role: 'branch', place: 'Nowhere' }]) assert.equal((await call(a, url + id, 'PATCH', bad)).status, 400, JSON.stringify(bad));
-  const u = await get(id); assert.deepEqual([u.name, u.username, u.role, u.branch], ['Edited', 'edited.user', 'branch', 'Delhi']);
+  assert.equal((await call(a, url + id, 'PATCH', { name: 'Edited', username: 'Edited.User', role: 'user', place: 'Delhi' })).status, 200);
+  const me = (await call(t, '/me')).d; assert.deepEqual([me.name, me.role, me.scope.branch], ['Edited', 'Data User', 'Delhi']); // applies while signed in
+  assert.equal(await signIn('edit.me', PW), undefined); assert.ok(await signIn('edited.user', PW)); // same password
+  for (const bad of [{ name: 'X', username: 'admin' }, { name: 'X', username: 'a b' }, { name: ' ' }, { name: 'X', role: 'nope' }, { name: 'X', role: 'user', place: 'Nowhere' }]) assert.equal((await call(a, url + id, 'PATCH', bad)).status, 400, JSON.stringify(bad));
+  const u = await get(id); assert.deepEqual([u.name, u.username, u.role, u.branch], ['Edited', 'edited.user', 'user', 'Delhi']);
   assert.equal((await call(a, url + 'u8', 'PATCH', { name: 'Anita Verma', role: 'actuary' })).status, 400); assert.equal((await call(a, url + 'u8', 'PATCH', { name: 'Anita Verma', username: 'admin' })).status, 200);
   const s = await signIn('edited.user', PW); // a new password in the same edit ends old sessions
   assert.equal((await call(a, url + id, 'PATCH', { name: 'X', username: 'edited.user', password: 'short' })).status, 400); assert.equal((await get(id)).name, 'Edited');
@@ -199,4 +170,44 @@ test('deleting a user ends their access at once, and only the administrator can 
   assert.equal((await call(t, '/me')).status, 401); assert.equal(await signIn('delete.me', PW), undefined);
   assert.equal((await call(a, '/admin/users/' + id, 'DELETE')).status, 404); assert.equal((await call(a, '/admin/users/u8', 'DELETE')).status, 400);
   assert.equal((await call(a, '/admin/users', 'POST', nu)).status, 200); // the username is free again
+});
+
+test('there are four roles, the actuary has the AI Agent Studio, and the administrator home has no figures', async () => {
+  const a = await login('u8'), t = await login('u4');
+  assert.deepEqual((await call(a, '/admin')).d.roles.map((r) => r.label), ['Data User', 'Data Scientist', 'Actuary', 'Administrator']);
+  assert.ok((await call(t, '/me')).d.modules.some((m) => m.label === 'AI Agent Studio'));
+  const { agents } = (await call(t, '/ai/agents')).d; assert.ok(agents.length && !agents.some((x) => x.id === 'fraud'));
+  for (const x of agents) assert.equal((await call(t, `/ai/agents/${x.id}/run`, 'POST')).status, 200, x.id);
+  assert.equal((await call(t, '/ai/agents/fraud/run', 'POST')).status, 403);
+  assert.equal((await call(a, '/home')).d.kpis.length, 0); assert.ok((await call(t, '/home')).d.kpis.length);
+  for (const p of ['/ai/security', '/solution']) assert.equal((await call(a, p)).status, 404);
+});
+test('users from the earlier roles keep their login and never gain a wider data scope', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oicl-')), file = join(dir, 'access.json');
+  try {
+    const users = [['branch', { branch: 'Delhi' }], ['branch', {}], ['tpa', { tpa: 'Sample TPA A' }], ['tpa', {}], ['leader', {}], ['actuary', {}], ['admin', {}]].map(([role, x], i) => ({ id: `x${i}`, name: role, role, active: true, username: `x${i}`, password: 'hash', ...x }));
+    writeFileSync(file, JSON.stringify({ users, roles: [{ id: 'branch' }] }));
+    const s = createStore(file);
+    assert.deepEqual(s.users.map((u) => [u.role, s.scopeOf(u)]), [['user', { branch: 'Delhi' }], ['user', { branch: '(none)' }], ['user', { tpa: 'Sample TPA A' }], ['user', { branch: '(none)' }], ['user', {}], ['actuary', {}], ['admin', {}]]);
+    assert.ok(s.users.every((u, i) => u.password === 'hash' && u.username === `x${i}`));
+    assert.deepEqual(s.profile(s.users[2]).functions, []); assert.deepEqual(createStore(file).users, s.users);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+test('without a data scope in the request, a user keeps theirs and a new Data User sees all data', async () => {
+  const a = await login('u8'), scope = async (id) => (await call(await login(id), '/me')).d.scope;
+  for (const id of ['u1', 'u6']) { const before = await scope(id); assert.equal((await call(a, `/admin/users/${id}`, 'PATCH', { role: 'user' })).status, 200); assert.deepEqual(await scope(id), before); assert.ok(Object.keys(before).length); }
+  assert.equal((await call(a, '/admin/users', 'POST', { name: 'No Scope', role: 'user', username: 'no.scope', password: PW })).status, 200);
+  assert.deepEqual((await call(await signIn('no.scope', PW), '/me')).d.scope, {});
+});
+test('a restart keeps people signed in, but not after sign-out or removal', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oicl-')), file = join(dir, 'access.json'), again = () => createStore(file).sessions;
+  try {
+    const { sessions } = createStore(file), expires = Date.now() + 60000;
+    for (const [t, userId, e] of [['tok-a', 'u1', expires], ['tok-b', 'u1', expires], ['tok-c', 'u2', expires], ['tok-old', 'u3', 1]]) sessions.set(t, { userId, expires: e });
+    assert.equal(again().get('tok-a').userId, 'u1'); assert.equal(again().get('tok-old'), undefined); assert.equal(again().get('wrong'), undefined);
+    assert.ok(!readFileSync(join(dir, 'access.sessions.json'), 'utf8').includes('tok-'));
+    sessions.delete('tok-c'); assert.equal(again().get('tok-c'), undefined);
+    sessions.endAll('u1', 'tok-b'); assert.equal(again().get('tok-a'), undefined); assert.ok(again().get('tok-b'));
+    writeFileSync(join(dir, 'access.sessions.json'), 'broken'); assert.equal(again().get('tok-b'), undefined);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

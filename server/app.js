@@ -2,35 +2,30 @@ import express from 'express';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { hash, verify, readCredentials, readUsername } from './auth.js';
-import { newSecret, matchStep, setupDetails } from './mfa.js';
 import { createStore, MODULES, FUNCTIONS, CONTENT } from './store.js';
 import { table, rows, MEASURES, DIMENSIONS, PREP_OPTIONS, QueryError, isOpen, canMeasure, canGroup } from './engine.js';
 import { REPORTS, DASHBOARDS, runReport, runDashboard, search360, view360 } from './content.js';
 import { ask } from './nlq.js';
 import { AGENTS, FEATURES, runAgent, train } from './ai.js';
 
+const ALL_DATA = 'All data';
 const SESSION_MS = 8 * 3600 * 1000, LOCK_MS = 5 * 60 * 1000, MAX_FAILURES = 5;
 const text = (v, max = 300) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
-/** Without a dataFile, accounts live in memory only (used by the tests). now is the clock for authenticator codes. */
-export function createApp({ dataFile, now = Date.now } = {}) {
+/** Without a dataFile, accounts live in memory only (used by the tests). */
+export function createApp({ dataFile } = {}) {
   const app = express(), store = createStore(dataFile);
   app.disable('x-powered-by');
   app.use(express.json({ limit: '50kb' }));
   app.use('/api', (req, res, next) => { req.body ??= {}; res.set('Cache-Control', 'no-store'); next(); });
 
-  // ---- Sign-in: username and password, then an authenticator app code (a live system would use AD / SSO / ZTNA) ----
-  const mfaKey = (u) => `mfa:${u.id}`, mfaLocked = (u) => store.failures.get(mfaKey(u))?.until > Date.now();
-  const MFA_LOCK = 'Too many wrong codes. Wait 5 minutes, or ask your administrator to reset your MFA.';
-  const startSession = (user, how) => {
+  // ---- Sign-in: username and password (a live system would use AD / SSO / ZTNA and MFA) ----
+  const startSession = (user) => {
     const token = randomBytes(24).toString('hex');
     store.sessions.set(token, { userId: user.id, expires: Date.now() + SESSION_MS });
-    store.log(user, 'Sign in', how);
+    store.log(user, 'Sign in', '');
     return { token, user: store.profile(user) };
   };
-  const endAccess = (u, keep) => {
-    for (const [k, s] of store.sessions) if (s.userId === u.id && k !== keep) store.sessions.delete(k);
-    for (const [k, c] of store.challenges) if (c.userId === u.id) store.challenges.delete(k);
-  };
+  const endAccess = (u, keep) => store.sessions.endAll(u.id, keep);
   app.post('/api/auth/login', async (req, res) => {
     const username = text(req.body.username, 60).toLowerCase(), password = typeof req.body.password === 'string' ? req.body.password.slice(0, 128) : '';
     if (!username || !password) return res.status(400).json({ error: 'Enter your username and password.' });
@@ -45,36 +40,7 @@ export function createApp({ dataFile, now = Date.now } = {}) {
       return res.status(401).json({ error: 'The username or password is not correct.' });
     }
     store.failures.delete(username);
-    for (const [k, c] of store.challenges) if (c.expires < Date.now()) store.challenges.delete(k);
-    if (user.mfaOff) return res.json(startSession(user, 'Password only (MFA off)'));
-    if (mfaLocked(user)) return res.status(429).json({ error: MFA_LOCK });
-    const challenge = randomBytes(24).toString('hex'), secret = user.mfa ? undefined : newSecret();
-    const setup = secret && await setupDetails(secret, user.username);
-    store.challenges.set(challenge, { userId: user.id, secret, expires: Date.now() + (secret ? 2 : 1) * LOCK_MS });
-    res.json({ challenge, setup });
-  });
-  app.post('/api/auth/verify', (req, res) => {
-    const c = store.challenges.get(req.body.challenge), user = c && c.expires > Date.now() && store.users.find((u) => u.id === c.userId && u.active);
-    // A setup challenge is only good while the user has no app linked.
-    if (!user || !!c.secret === !!user.mfa) return res.status(401).json({ error: 'This login has timed out. Enter your username and password again.' });
-    if (c.secret) {
-      const step = matchStep(c.secret, String(req.body.code || ''), now());
-      if (step === null) return res.status(400).json({ error: 'That code is not correct. Enter the code showing in the app now, and check that the phone time is set to automatic.' });
-      user.mfa = { secret: c.secret, lastStep: step };
-      store.challenges.delete(req.body.challenge); store.save();
-      store.log(user, 'Set up MFA', 'Authenticator app linked');
-      return res.json(startSession(user, 'Password and authenticator app'));
-    }
-    if (mfaLocked(user)) return res.status(429).json({ error: MFA_LOCK });
-    const step = matchStep(user.mfa.secret, String(req.body.code || ''), now(), user.mfa.lastStep);
-    if (step === null) {
-      const f = store.failures.get(mfaKey(user)), count = (f && !f.until ? f.count : 0) + 1;
-      store.failures.set(mfaKey(user), count >= MAX_FAILURES ? { until: Date.now() + LOCK_MS } : { count });
-      store.log(user, 'Sign in', 'Wrong MFA code', 'Denied');
-      return res.status(400).json({ error: 'That code is not correct or was already used. Wait for the next code in the app.' });
-    }
-    user.mfa.lastStep = step; store.failures.delete(mfaKey(user)); store.challenges.delete(req.body.challenge); store.save();
-    res.json(startSession(user, 'Password and authenticator app'));
+    res.json(startSession(user));
   });
 
   // ---- Simulated API gateway: authenticate, authorise, route, log ----
@@ -90,7 +56,6 @@ export function createApp({ dataFile, now = Date.now } = {}) {
   const need = (id) => (req, res, next) => {
     const m = MODULES.find((x) => x.id === id);
     if (!req.role.modules.includes(id)) return deny(req, res, m.label);
-    store.traffic[m.source] = (store.traffic[m.source] || 0) + 1;
     next();
   };
   const needFn = (id) => (req, res, next) => (can(req, id) ? next() : deny(req, res, FUNCTIONS.find((f) => f.id === id).label));
@@ -106,7 +71,8 @@ export function createApp({ dataFile, now = Date.now } = {}) {
   });
   app.get('/api/home', (req, res) => {
     const has = (a) => req.role.content.includes(a), { c, p } = rows({}, req.scope);
-    const ids = [...(has('business') ? ['premium', 'lossRatio'] : []), ...(has('claims') ? ['openClaims', 'settleDays'] : []), ...(has('fraud') ? ['fraudAlerts'] : [])].slice(0, 4);
+    // The administrator's home page has no figures.
+    const ids = req.role.id === 'admin' ? [] : [...(has('business') ? ['premium', 'lossRatio'] : []), ...(has('claims') ? ['openClaims', 'settleDays'] : []), ...(has('fraud') ? ['fraudAlerts'] : [])].slice(0, 4);
     res.json({
       kpis: ids.map((m) => ({ label: MEASURES[m].label, unit: MEASURES[m].unit, value: MEASURES[m].fn(c, p) })),
       oldest: has('claims') ? c.filter(isOpen).sort((a, b) => a.date.localeCompare(b.date)).slice(0, 5).map(({ id, date, lob, branch, status, amount }) => ({ id, date, lob, branch, status, amount })) : [],
@@ -150,9 +116,9 @@ export function createApp({ dataFile, now = Date.now } = {}) {
   app.post('/api/vda/nlq', need('nlq'), (req, res) => {
     const q = text(req.body.question);
     if (!q) throw new QueryError('Type a question first.');
-    const g = store.guard(req.user, q, 'Natural Language Query');
+    const g = store.guard(q);
     store.log(req.user, 'Ask NLQ', g.masked, g.blocked ? 'Blocked' : 'Allowed');
-    if (g.blocked) return res.json({ understood: false, denied: true, answer: `AI Security stopped this request (${g.rules.join(', ')}).` });
+    if (g.blocked) return res.json({ understood: false, denied: true, answer: `This request was stopped for security reasons (${g.rules.join(', ')}).` });
     res.json(ask(g.masked, req.scope, req.role.content));
   });
   const measuresFor = (req) => Object.entries(MEASURES).filter(([id]) => canMeasure(req.role.content, id));
@@ -201,23 +167,18 @@ export function createApp({ dataFile, now = Date.now } = {}) {
     store.models.push({ id: store.nextId('m'), name, type: 'Fraud analytics', version: '0.1', stage: 'Draft', auc: out.auc, by: req.user.name });
     store.log(req.user, 'Register model', name); res.json(store.models);
   });
-  app.get('/api/ai/security', need('aisecurity'), (req, res) => res.json({ guards: store.guards, events: store.events }));
-  app.patch('/api/ai/security/guards/:id', need('aisecurity'), (req, res) => {
-    const g = store.guards.find((x) => x.id === req.params.id);
-    if (!g || typeof req.body.on !== 'boolean') return res.status(400).json({ error: 'Invalid guardrail change.' });
-    g.on = req.body.on; store.log(req.user, `Turn ${g.on ? 'on' : 'off'} guardrail`, g.label); res.json(store.guards);
-  });
-  app.post('/api/ai/security/test', need('aisecurity'), (req, res) => {
-    const t = text(req.body.text); if (!t) throw new QueryError('Type some text to test.');
-    res.json({ ...store.guard(req.user, t, 'Guardrail test'), events: store.events });
-  });
 
   // ---- User & Access Management ----
-  const adminState = () => ({ users: store.users.map(({ password, mfa, mfaOff, ...u }) => ({ ...u, hasLogin: !!password, mfa: { on: !mfaOff, linked: !!mfa } })), roles: store.roles, modules: MODULES, functions: FUNCTIONS, content: CONTENT, branches: DIMENSIONS.branch.values, tpas: DIMENSIONS.tpa.values, audit: store.audit });
-  const place = (role, b) => {
-    const list = role.scope === 'branch' ? DIMENSIONS.branch.values : role.scope === 'tpa' ? DIMENSIONS.tpa.values : null;
-    if (list && !list.includes(b.place)) throw new QueryError(`${role.label} needs a ${role.scope === 'tpa' ? 'TPA' : 'branch'}.`);
-    return { branch: undefined, tpa: undefined, ...(list && { [role.scope]: b.place }) };
+  const adminState = () => ({ users: store.users.map(({ password, ...u }) => ({ ...u, hasLogin: !!password })), roles: store.roles, modules: MODULES, functions: FUNCTIONS, content: CONTENT, audit: store.audit });
+  /** The screens do not ask for a data scope: a user keeps the one they have, and a new Data User sees all data. */
+  const place = (role, b, u) => {
+    if (b.place === undefined && u?.role === role.id) return {};
+    const none = { branch: undefined, tpa: undefined, allData: undefined };
+    if (role.scope !== 'pick') return none;
+    if (b.place === undefined || b.place === ALL_DATA) return { ...none, allData: true };
+    const kind = ['branch', 'tpa'].find((k) => DIMENSIONS[k].values.includes(b.place));
+    if (!kind) throw new QueryError(`${role.label} needs a data scope.`);
+    return { ...none, [kind]: b.place };
   };
   app.get('/api/admin', need('access'), (req, res) => res.json(adminState()));
   const freeUsername = (username, id) => { if (store.users.some((u) => u.username === username && u.id !== id)) throw new QueryError(`The username "${username}" is already in use.`); };
@@ -228,16 +189,6 @@ export function createApp({ dataFile, now = Date.now } = {}) {
     freeUsername(username);
     store.users.push({ id: `u${randomBytes(5).toString('hex')}`, name, role: role.id, active: true, ...where, username, password: hashed });
     store.save(); store.log(req.user, 'Add user', `${name} (${username}): ${role.label}`); res.json(adminState());
-  });
-  /** Turn MFA on or off for a user, or unlink a lost phone so the user links a new one at the next login. */
-  app.post('/api/admin/users/:id/mfa', need('access'), (req, res) => {
-    const u = store.users.find((x) => x.id === req.params.id), { on, reset } = req.body;
-    if (!u) return res.status(404).json({ error: 'User not found.' });
-    if (reset === true) { delete u.mfa; store.failures.delete(mfaKey(u)); store.log(req.user, 'Reset MFA', u.name); }
-    else if (typeof on === 'boolean') { u.mfaOff = !on; store.log(req.user, on ? 'Turn on MFA' : 'Turn off MFA', u.name); }
-    else throw new QueryError('Invalid MFA change.');
-    if (reset === true || on) endAccess(u, req.token);
-    store.save(); res.json(adminState());
   });
   app.patch('/api/admin/users/:id', need('access'), async (req, res) => {
     const u = store.users.find((x) => x.id === req.params.id);
@@ -253,11 +204,11 @@ export function createApp({ dataFile, now = Date.now } = {}) {
     }
     const role = b.role && store.roles.find((r) => r.id === b.role);
     if (b.role && !role) throw new QueryError('Unknown role.');
-    if (role) Object.assign(next, { role: role.id }, place(role, b));
+    if (role) Object.assign(next, { role: role.id }, place(role, b, u));
     const changed = (k) => k in next && next[k] !== u[k], old = u.name;
     if (changed('name')) store.log(req.user, 'Edit user', `Name: ${old} to ${next.name}`);
     if (changed('username') && !first) { store.failures.delete(u.username); store.log(req.user, 'Edit user', `${next.name || old}: username ${u.username} to ${next.username}`); }
-    if (['role', 'branch', 'tpa'].some(changed)) store.log(req.user, 'Change role', `${next.name || old}: ${role.label}${b.place && (next.branch || next.tpa) ? `, ${b.place}` : ''}`);
+    if (['role', 'branch', 'tpa', 'allData'].some(changed)) store.log(req.user, 'Change role', `${next.name || old}: ${role.label}${b.place ? `, ${b.place}` : ''}`);
     Object.assign(u, next);
     if (password) { u.password = password; store.failures.delete(u.username); endAccess(u, req.token); store.log(req.user, first ? 'Create credentials' : 'Reset password', `${u.name} (${u.username})`); }
     if (typeof b.active === 'boolean') { u.active = b.active; store.log(req.user, u.active ? 'Activate user' : 'Deactivate user', u.name); }
@@ -267,7 +218,7 @@ export function createApp({ dataFile, now = Date.now } = {}) {
     const u = store.users.find((x) => x.id === req.params.id);
     if (!u) return res.status(404).json({ error: 'User not found.' });
     if (u.id === req.user.id) throw new QueryError('You cannot delete your own account.');
-    endAccess(u); store.failures.delete(u.username); store.failures.delete(mfaKey(u));
+    endAccess(u); store.failures.delete(u.username);
     store.users.splice(store.users.indexOf(u), 1);
     store.save(); store.log(req.user, 'Delete user', u.username ? `${u.name} (${u.username})` : u.name); res.json(adminState());
   });
@@ -279,8 +230,6 @@ export function createApp({ dataFile, now = Date.now } = {}) {
     role[kind] = on ? [...new Set([...role[kind], item])] : role[kind].filter((m) => m !== item);
     store.save(); store.log(req.user, on ? 'Grant permission' : 'Remove permission', `${role.label}: ${x.label}`); res.json(adminState());
   });
-  app.post('/api/admin/reset', need('access'), (req, res) => { store.reset(); store.save(); store.log(req.user, 'Reset demo', 'Activity cleared and default permissions restored'); res.json(adminState()); });
-  app.get('/api/solution', need('solution'), (req, res) => res.json({ traffic: store.traffic }));
 
   app.use('/api', (req, res) => res.status(404).json({ error: 'Not found.' }));
   app.use(express.static(fileURLToPath(new URL('../client/dist', import.meta.url))));
