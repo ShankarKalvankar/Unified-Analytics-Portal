@@ -16,7 +16,7 @@ Sign in as the administrator: username `admin`, password `Admin@123`. The super 
 ## Accounts
 Only the administrator and the super user can sign in at first. The other sample users have no credentials until one of them opens **Modify user** and gives them a username and password.
 
-- When the administrator adds, modifies, suspends or deletes a user, it becomes a request under **Approval Requests**. Nothing changes until the super user approves it; then it is made automatically and the request shows Complete. Only these two roles see that page.
+- When the administrator adds, modifies, suspends or deletes a user, it becomes a request under **Approval Requests**. Nothing changes until the super user approves it; then it is made automatically and the request shows Complete. Only the super user sees that page.
 - A suspended user is signed out and cannot sign in until someone clicks **Activate**. Their account and settings are kept. Activating also needs approval.
 - The super user's own changes apply at once, and the super user can also approve AI agent actions from any user.
 - Changes under **Roles and permissions** apply at once and need no approval.

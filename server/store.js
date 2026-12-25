@@ -26,7 +26,7 @@ const initialRoles = () => [
   { id: 'user', label: 'Data User', scope: 'pick', modules: ['reports', 'dashboards'], functions: ['export', 'personal'], content: ['business', 'claims', 'tpa', 'customer'] },
   { id: 'scientist', label: 'Data Scientist', scope: 'all', modules: ['reports', 'dashboards', 'nlq', 'agents', 'aiworkbench'], functions: ['export'], content: ['business', 'claims', 'tpa', 'fraud', 'risk', 'governance'] },
   { id: 'actuary', label: 'Actuary', scope: 'all', modules: ['reports', 'dashboards', 'nlq', 'agents'], functions: ['export'], content: ['business', 'claims', 'tpa', 'risk'] },
-  { id: 'admin', label: 'Administrator', scope: 'all', modules: all(MODULES), functions: all(FUNCTIONS), content: all(CONTENT) },
+  { id: 'admin', label: 'Administrator', scope: 'all', modules: all(MODULES).filter((m) => m !== 'approvals'), functions: all(FUNCTIONS), content: all(CONTENT) },
   superRole(),
 ];
 /** Earlier versions had more roles. Their users become Data Users and keep the data scope they had. */
@@ -88,7 +88,9 @@ export function createStore(file) {
     },
     /** A TPA is an outside company, so its users never get exports, personal details or other data areas. */
     roleOf(u) {
-      const role = s.roles.find((r) => r.id === u.role);
+      let role = s.roles.find((r) => r.id === u.role);
+      // Approval Requests belongs to the super user alone, whatever an older saved role says.
+      if (role.id !== 'super') role = { ...role, modules: role.modules.filter((m) => m !== 'approvals') };
       return u.tpa ? { ...role, functions: [], content: role.content.filter((c) => ['claims', 'tpa'].includes(c)) } : role;
     },
     scopeOf(u) {
@@ -116,7 +118,7 @@ export function createStore(file) {
     if (!old) s.roles = saved.roles.map((r) => ({ ...r, modules: r.modules.filter((m) => MODULES.some((x) => x.id === m)) })); // otherwise the new default roles; modules that no longer exist are dropped
     s.requests = saved.requests || [];
     const noSuper = !s.roles.some((r) => r.id === 'super'); // saved before the super user existed
-    if (noSuper) { s.roles.push(superRole()); const a = s.roles.find((r) => r.id === 'admin'); a.modules = [...new Set([...a.modules, 'approvals'])]; }
+    if (noSuper) { s.roles.push(superRole()); }
     const first = !s.users.some((u) => u.role === 'super') && superUser();
     if (first) { while (s.users.some((u) => u.username === first.username)) first.username += '1'; while (s.users.some((u) => u.id === first.id)) first.id += 'a'; s.users.push(first); }
     if (old || noSuper || first || saved.users.some((u) => 'mfa' in u || 'mfaOff' in u)) s.save();

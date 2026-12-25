@@ -207,7 +207,7 @@ test('a restart keeps people signed in, but not after sign-out or removal', () =
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 test('the administrator only asks: nothing changes until the super user approves', async () => {
-  const a = await login('u8'), s = await login('u10'), n = await login('u5'), users = async () => (await call(a, '/admin')).d.users, reqs = async (t = a) => (await call(t, '/approvals')).d.requests;
+  const a = await login('u8'), s = await login('u10'), n = await login('u5'), users = async () => (await call(a, '/admin')).d.users, reqs = async (t = s) => (await call(t, '/approvals')).d.requests;
   const nu = { name: 'Asked For', role: 'user', username: 'asked.for', password: PW };
   // add
   const before = (await call(s, '/me')).d.waiting;
@@ -259,6 +259,6 @@ test('requests survive a restart, and an older user file gets a super user once'
     s.roles[1].modules.push('analytics'); s.save(); assert.ok(!createStore(file).roles[1].modules.includes('analytics')); s.roles[1].modules.pop(); // a removed module
     const users = s.users.filter((u) => u.role !== 'super'), roles = s.roles.filter((r) => r.id !== 'super').map((r) => ({ ...r, modules: r.modules.filter((m) => m !== 'approvals') }));
     writeFileSync(file, JSON.stringify({ users, roles }));
-    for (let i = 0; i < 2; i++) { const x = createStore(file); assert.equal(x.users.length, users.length + 1); assert.deepEqual(x.users.slice(0, -1), users); assert.deepEqual(x.roles.filter((r) => r.modules.includes('approvals')).map((r) => r.id), ['admin', 'super']); }
+    for (let i = 0; i < 2; i++) { const x = createStore(file); assert.equal(x.users.length, users.length + 1); assert.deepEqual(x.users.slice(0, -1), users); assert.deepEqual(x.roles.filter((r) => r.modules.includes('approvals')).map((r) => r.id), ['super']); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
