@@ -16,19 +16,20 @@ export const api = async (path, opts) => (await request(path, opts)).json();
 export const post = (path, body = {}) => api(path, { method: 'POST', body });
 export const del = (path) => api(path, { method: 'DELETE' });
 export const patch = (path, body) => api(path, { method: 'PATCH', body });
-export async function download(path, name) {
-  const url = URL.createObjectURL(await (await request(path)).blob());
-  Object.assign(document.createElement('a'), { href: url, download: name }).click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-export function useApi(path) {
+/** With `every` (milliseconds), it also checks for new data quietly in the background. */
+export function useApi(path, every) {
   const [s, set] = useState({ data: null, error: null, loading: true }); const n = useRef(0);
   const load = useCallback(() => {
     const id = ++n.current; set((x) => ({ ...x, loading: true, error: null }));
     api(path).then((data) => id === n.current && set({ data, error: null, loading: false }), (e) => id === n.current && set({ data: null, error: e.message, loading: false }));
   }, [path]);
   useEffect(() => { load(); return () => { n.current++; }; }, [load]);
-  return { ...s, reload: load, setData: (data) => set({ data, error: null, loading: false }) };
+  useEffect(() => {
+    if (!every) return;
+    const t = setInterval(() => { const id = n.current; if (!document.hidden) api(path).then((data) => id === n.current && set({ data, error: null, loading: false }), () => {}); }, every);
+    return () => clearInterval(t);
+  }, [path, every]);
+  return { ...s, reload: load, setData: (data) => { n.current++; set({ data, error: null, loading: false }); } };
 }
 /** Wraps a button action with busy and error state. */
 export function useAction() {

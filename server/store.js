@@ -6,11 +6,11 @@ import { hashSync } from './auth.js';
 export const MODULES = [
   { id: 'reports', label: 'Reports', about: 'MIS and operational reports' },
   { id: 'dashboards', label: 'Dashboards', about: 'Business, claims, fraud and risk views' },
-  { id: 'nlq', label: 'Natural Language Query', about: 'Ask questions of governed data in plain English' },
-  { id: 'analytics', label: 'Analytics Workbench', about: 'Explore and prepare data' },
+  { id: 'nlq', label: 'Copilot', about: 'Ask questions of governed data in plain English' },
   { id: 'agents', label: 'AI Agent Studio', about: 'Agentic AI and intelligent automation' },
   { id: 'aiworkbench', label: 'AI Workbench', about: 'Train and register models' },
   { id: 'access', label: 'User & Access Management', about: 'Users, roles and audit trail' },
+  { id: 'approvals', label: 'Approval Requests', about: 'User changes waiting for the super user' },
 ];
 export const FUNCTIONS = [
   { id: 'export', label: 'Export data' }, { id: 'approve', label: 'Approve AI agent actions' }, { id: 'personal', label: 'View personal details' },
@@ -19,24 +19,28 @@ export const CONTENT = [
   { id: 'business', label: 'Business' }, { id: 'claims', label: 'Claims' }, { id: 'tpa', label: 'TPA' }, { id: 'fraud', label: 'Fraud' },
   { id: 'risk', label: 'Risk' }, { id: 'customer', label: 'Customer & Agent 360' }, { id: 'governance', label: 'Data governance' },
 ];
+export const WAITING = 'Waiting for approval';
 const all = (a) => a.map((x) => x.id);
+const superRole = () => ({ id: 'super', label: 'Super User', scope: 'all', modules: all(MODULES), functions: all(FUNCTIONS), content: all(CONTENT) });
 const initialRoles = () => [
   { id: 'user', label: 'Data User', scope: 'pick', modules: ['reports', 'dashboards'], functions: ['export', 'personal'], content: ['business', 'claims', 'tpa', 'customer'] },
-  { id: 'scientist', label: 'Data Scientist', scope: 'all', modules: ['reports', 'dashboards', 'nlq', 'analytics', 'agents', 'aiworkbench'], functions: ['export'], content: ['business', 'claims', 'tpa', 'fraud', 'risk', 'governance'] },
-  { id: 'actuary', label: 'Actuary', scope: 'all', modules: ['reports', 'dashboards', 'nlq', 'analytics', 'agents'], functions: ['export'], content: ['business', 'claims', 'tpa', 'risk'] },
+  { id: 'scientist', label: 'Data Scientist', scope: 'all', modules: ['reports', 'dashboards', 'nlq', 'agents', 'aiworkbench'], functions: ['export'], content: ['business', 'claims', 'tpa', 'fraud', 'risk', 'governance'] },
+  { id: 'actuary', label: 'Actuary', scope: 'all', modules: ['reports', 'dashboards', 'nlq', 'agents'], functions: ['export'], content: ['business', 'claims', 'tpa', 'risk'] },
   { id: 'admin', label: 'Administrator', scope: 'all', modules: all(MODULES), functions: all(FUNCTIONS), content: all(CONTENT) },
+  superRole(),
 ];
 /** Earlier versions had more roles. Their users become Data Users and keep the data scope they had. */
 const upgrade = (u) => (['branch', 'tpa', 'leader', 'claims', 'security'].includes(u.role) ? { ...u, role: 'user', ...(!['branch', 'tpa'].includes(u.role) && { allData: true }) } : u);
-/** Only the administrator can sign in at first. Everyone else needs credentials from the administrator. */
-export const FIRST_ADMIN_PASSWORD = 'Admin@123';
+/** Only the administrator and the super user can sign in at first. Everyone else needs credentials from them. */
+export const FIRST_ADMIN_PASSWORD = 'Admin@123', FIRST_SUPER_PASSWORD = 'Super@123';
+const superUser = () => ({ active: true, id: 'u10', name: 'Vikram Rao', role: 'super', username: 'superuser', password: hashSync(FIRST_SUPER_PASSWORD) });
 const initialUsers = () => [
   { id: 'u1', name: 'Rajesh Menon', role: 'user', branch: 'Mumbai' }, { id: 'u2', name: 'Sudha Raman', role: 'user', allData: true },
   { id: 'u3', name: 'Pooja Deshmukh', role: 'user', allData: true }, { id: 'u4', name: 'Arvind Krishnan', role: 'actuary' },
   { id: 'u5', name: 'Neha Kapoor', role: 'scientist' }, { id: 'u6', name: 'Samir Qureshi', role: 'user', tpa: 'Sample TPA A' },
   { id: 'u7', name: 'Geeta Pillai', role: 'user', allData: true }, { id: 'u8', name: 'Anita Verma', role: 'admin' },
   { id: 'u9', name: 'Bikash Saikia', role: 'user', branch: 'Guwahati' },
-].map((u) => ({ active: true, ...u, ...(u.role === 'admin' && { username: 'admin', password: hashSync(FIRST_ADMIN_PASSWORD) }) }));
+].map((u) => ({ active: true, ...u, ...(u.role === 'admin' && { username: 'admin', password: hashSync(FIRST_ADMIN_PASSWORD) }) })).concat(superUser());
 /** Checks on free text before it reaches an AI service. Always on. */
 const GUARDS = { injection: 'Block prompt injection', bypass: 'Block access-bypass requests' };
 
@@ -62,8 +66,9 @@ function createSessions(file) {
 }
 export function createStore(file) {
   const s = {
+    requests: [], // user changes the administrator asked for, newest first
     sessions: createSessions(file && file.replace(/(\.json)?$/, '.sessions.json')), failures: new Map(),
-    save() { if (file) write(file, { users: s.users, roles: s.roles }); },
+    save() { if (file) write(file, { users: s.users, roles: s.roles, requests: s.requests }); },
     /** Clears activity and restores default permissions. User accounts are kept. */
     reset() {
       s.roles = initialRoles();
@@ -89,7 +94,7 @@ export function createStore(file) {
     },
     profile(u) {
       const role = s.roleOf(u);
-      return { id: u.id, name: u.name, role: role.label, scope: s.scopeOf(u), modules: MODULES.filter((m) => role.modules.includes(m.id)), functions: role.functions, content: role.content };
+      return { id: u.id, name: u.name, role: role.label, roleId: role.id, waiting: role.id === 'super' ? s.requests.filter((x) => x.status === WAITING).length + s.runs.filter((x) => x.state === WAITING).length : 0, scope: s.scopeOf(u), modules: MODULES.filter((m) => role.modules.includes(m.id)), functions: role.functions, content: role.content };
     },
     guard(text) {
       const hits = [];
@@ -105,8 +110,13 @@ export function createStore(file) {
     if (!Array.isArray(saved.users) || !Array.isArray(saved.roles)) throw new Error(`${file} is not a valid user file.`);
     const old = saved.roles.some((r) => r.id === 'branch');
     s.users = saved.users.map(({ mfa, mfaOff, ...u }) => (old ? upgrade(u) : u)); // drops keys saved when the portal used an authenticator app
-    if (!old) s.roles = saved.roles; // otherwise the new default roles
-    if (old || saved.users.some((u) => 'mfa' in u || 'mfaOff' in u)) s.save();
+    if (!old) s.roles = saved.roles.map((r) => ({ ...r, modules: r.modules.filter((m) => MODULES.some((x) => x.id === m)) })); // otherwise the new default roles; modules that no longer exist are dropped
+    s.requests = saved.requests || [];
+    const noSuper = !s.roles.some((r) => r.id === 'super'); // saved before the super user existed
+    if (noSuper) { s.roles.push(superRole()); const a = s.roles.find((r) => r.id === 'admin'); a.modules = [...new Set([...a.modules, 'approvals'])]; }
+    const first = !s.users.some((u) => u.role === 'super') && superUser();
+    if (first) { while (s.users.some((u) => u.username === first.username)) first.username += '1'; while (s.users.some((u) => u.id === first.id)) first.id += 'a'; s.users.push(first); }
+    if (old || noSuper || first || saved.users.some((u) => 'mfa' in u || 'mfaOff' in u)) s.save();
   } else { s.users = initialUsers(); s.save(); }
   return s;
 }

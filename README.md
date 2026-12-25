@@ -11,10 +11,15 @@ npm start
 
 This installs packages on the first run, rebuilds the screens if they changed, starts the portal and opens http://localhost:4000. While it runs, saved code changes are applied within a few seconds: refresh the browser to see them, without signing in again. To stop it, press Ctrl+C or run `npm stop` in any terminal.
 
-Sign in as the administrator: username `admin`, password `Admin@123`. Change this password under User & Access Management.
+Sign in as the administrator: username `admin`, password `Admin@123`. The super user is `superuser`, password `Super@123`. Change both passwords under User & Access Management.
 
 ## Accounts
-Only the administrator can sign in at first. The other sample users have no credentials until the administrator clicks **Edit** and gives them a username and password, or adds a new user.
+Only the administrator and the super user can sign in at first. The other sample users have no credentials until one of them opens **Modify user** and gives them a username and password.
+
+- When the administrator adds, modifies, suspends or deletes a user, it becomes a request under **Approval Requests**. Nothing changes until the super user approves it; then it is made automatically and the request shows Complete. Only these two roles see that page.
+- A suspended user is signed out and cannot sign in until someone clicks **Activate**. Their account and settings are kept. Activating also needs approval.
+- The super user's own changes apply at once, and the super user can also approve AI agent actions from any user.
+- Changes under **Roles and permissions** apply at once and need no approval.
 
 - Users, roles and permissions are saved in `data/access.json` and survive a restart. Passwords are stored as salted hashes.
 - People stay signed in when the portal restarts, for up to 8 hours or until they close the browser tab.
@@ -23,21 +28,19 @@ Only the administrator can sign in at first. The other sample users have no cred
 - Administrator password lost: stop the portal, delete `data/access.json`, and start again. This removes every account you created.
 
 ## Suggested walkthrough
-Give these users a username and password first (**Edit**).
-
-1. **Data User (Mumbai)**: only Reports and Dashboards appear, with Mumbai data only.
-2. **Data User for a TPA**: sees only its own health claims, with customer names hidden and no export.
-3. **Actuary**: gains NLQ, the Analytics Workbench and the AI Agent Studio. Ask "Top 3 branches by premium".
-4. **Data Scientist**: train and register a model in the AI Workbench.
-5. **Administrator**: run the Fraud investigation agent, then approve the referral. Grant NLQ to Data User; it applies immediately. Then open the audit trail.
+1. **Any user**: the sidebar shows only the sections of their role. Opening Reports, Dashboards, Copilot, AI Agent Studio or AI Workbench shows "Redirecting to ...".
+2. **Administrator**: add, modify, suspend or delete a user. It goes for approval.
+3. **Super User**: approve it under Approval Requests. The change is made and the request shows Complete.
+4. **Administrator**: change a box under Roles and permissions; that user's sidebar changes. Then open the audit trail.
 
 ## Where each item in the slides and write-up appears
 | Source item | In the demo |
 |---|---|
 | Reports; Dashboards | Two separate modules |
-| NLQ; Analytics Workbench; AI Workbench | One module each |
+| NLQ | Copilot |
+| Analytics Workbench | Not included |
 | AI Agents / Agentic AI, Generative AI, Intelligent Automation | AI Agent Studio |
-| AI Security | Checks on every NLQ question; no separate screen |
+| AI Security | No separate screen |
 | User & Access Management (RBAC), monitoring and audit | User & Access Management |
 | Fraud, Risk, Customer360 / Agent360, Data Governance, Data Quality, MDM | Dashboards |
 | AI / ML model development | AI Workbench |
@@ -46,10 +49,9 @@ Give these users a username and password first (**Edit**).
 The role-to-module mapping is a proposal to confirm with OICL. The Administrator has every module so one person can present the whole demo; a live system should separate those duties.
 
 ## What is simulated
+- **Reports, Dashboards, Copilot, AI Agent Studio and AI Workbench** show only "Redirecting to ...". Each will open another system once it is connected.
 - **Sign-in** checks real passwords, but there is no HTTPS and no MFA, so the server accepts connections from this computer only. Do not host it as it is.
-- **NLQ** matches keywords. It does not use a language model.
-- **AI Agent Studio** agents follow fixed rules on the sample data. Approving an action changes nothing outside the demo.
-- **AI Workbench** trains a real logistic regression, but on fictional claims.
+- **Sample data**: the server still has fictional data and sample APIs for the five sections, but no screen shows them.
 
 ## Code
 - `server/app.js`: API and access checks

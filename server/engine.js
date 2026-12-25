@@ -24,22 +24,9 @@ export const isOpen = (c) => c.status === 'Under review' || c.status === 'Pendin
 export class QueryError extends Error {}
 export const has = (o, k) => typeof k === 'string' && Object.hasOwn(o, k);
 
-/** Data areas that unlock each measure and grouping. Used by NLQ and the Analytics Workbench. */
+/** Data areas that unlock each measure and grouping. Used by Copilot. */
 export const canMeasure = (content, id) => (['premium', 'policies'].includes(id) ? ['business'] : id === 'lossRatio' ? ['business', 'risk'] : id === 'fraudAlerts' ? ['fraud'] : ['claims']).some((a) => content.includes(a));
 export const canGroup = (content, id) => id !== 'tpa' || content.includes('tpa');
-
-const PREP = {
-  excludeRejected: { label: 'Exclude rejected claims', apply: (c) => c.filter((x) => x.status !== 'Rejected') },
-  completeOnly: { label: 'Exclude claims with missing documents', apply: (c) => c.filter((x) => !x.docsMissing) },
-  capLarge: {
-    label: 'Cap amounts at the 99th percentile', apply: (c) => {
-      if (!c.length) return c;
-      const cap = c.map((x) => x.amount).sort((a, b) => a - b)[Math.floor((c.length - 1) * 0.99)];
-      return c.map((x) => (x.amount > cap ? { ...x, amount: cap } : x));
-    },
-  },
-};
-export const PREP_OPTIONS = Object.entries(PREP).map(([id, p]) => ({ id, label: p.label }));
 
 const matcher = (f) => (x) => Object.entries(f).every(([k, v]) => !v || x[k] === v);
 /** Scope is applied last, so no filter supplied by a user can widen it. */
@@ -57,13 +44,11 @@ export function rows(filters = {}, scope = {}) {
   };
 }
 
-export function table({ by, measures, filters = {}, prep = [], limit, sort }, scope = {}) {
+export function table({ by, measures, filters = {}, limit, sort }, scope = {}) {
   if (!has(DIMENSIONS, by)) throw new QueryError('Choose a valid grouping.');
   if (!Array.isArray(measures) || !measures.length || measures.some((m) => !has(MEASURES, m))) throw new QueryError('Choose a valid measure.');
-  let { c, p, hasStatus } = rows(filters, scope);
+  const { c, p, hasStatus } = rows(filters, scope);
   if ((by === 'status' || hasStatus) && measures.some((m) => MEASURES[m].policy)) throw new QueryError('Premium, policies and loss ratio are policy figures, so they cannot be split by claim status.');
-  const rowsBefore = c.length;
-  for (const id of Array.isArray(prep) ? prep : []) if (has(PREP, id)) c = PREP[id].apply(c);
   const usesPolicies = measures.some((m) => MEASURES[m].policy);
   let out = DIMENSIONS[by].values.map((v) => {
     const cc = c.filter((x) => x[by] === v), pp = p.filter((x) => x[by] === v);
@@ -74,6 +59,5 @@ export function table({ by, measures, filters = {}, prep = [], limit, sort }, sc
   return {
     columns: [{ key: by, label: DIMENSIONS[by].label, unit: by === 'month' ? 'month' : 'text' }, ...measures.map((m) => ({ key: m, label: MEASURES[m].label, unit: MEASURES[m].unit }))],
     rows: out, total: Object.fromEntries(measures.map((m) => [m, MEASURES[m].fn(c, p)])),
-    rowsBefore, rowsAfter: c.length,
   };
 }

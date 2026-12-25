@@ -2,8 +2,8 @@ import express from 'express';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { hash, verify, readCredentials, readUsername } from './auth.js';
-import { createStore, MODULES, FUNCTIONS, CONTENT } from './store.js';
-import { table, rows, MEASURES, DIMENSIONS, PREP_OPTIONS, QueryError, isOpen, canMeasure, canGroup } from './engine.js';
+import { createStore, MODULES, FUNCTIONS, CONTENT, WAITING } from './store.js';
+import { DIMENSIONS, QueryError } from './engine.js';
 import { REPORTS, DASHBOARDS, runReport, runDashboard, search360, view360 } from './content.js';
 import { ask } from './nlq.js';
 import { AGENTS, FEATURES, runAgent, train } from './ai.js';
@@ -32,11 +32,15 @@ export function createApp({ dataFile } = {}) {
     const f = store.failures.get(username);
     if (f?.until > Date.now()) return res.status(429).json({ error: 'Too many wrong attempts. Wait 5 minutes, or ask your administrator to reset your password.' });
     const user = store.users.find((u) => u.username === username), ok = await verify(password, user?.password);
-    if (!ok || !user.active) {
+    if (ok && !user.active) {
+      store.log(user, 'Sign in', 'Suspended account', 'Denied');
+      return res.status(403).json({ error: 'Your account is suspended. Please contact your administrator.' });
+    }
+    if (!ok) {
       if (store.failures.size > 1000) store.failures.clear();
       const count = (f && !f.until ? f.count : 0) + 1;
       store.failures.set(username, count >= MAX_FAILURES ? { until: Date.now() + LOCK_MS } : { count });
-      store.log(user, 'Sign in', user ? 'Wrong password or inactive account' : 'Unknown username', 'Denied');
+      store.log(user, 'Sign in', user ? 'Wrong password' : 'Unknown username', 'Denied');
       return res.status(401).json({ error: 'The username or password is not correct.' });
     }
     store.failures.delete(username);
@@ -68,15 +72,6 @@ export function createApp({ dataFile } = {}) {
     if (!m) return res.status(404).json({ error: 'Page not found.' });
     if (!req.role.modules.includes(m.id)) return deny(req, res, m.label);
     res.json({ ok: true });
-  });
-  app.get('/api/home', (req, res) => {
-    const has = (a) => req.role.content.includes(a), { c, p } = rows({}, req.scope);
-    // The administrator's home page has no figures.
-    const ids = req.role.id === 'admin' ? [] : [...(has('business') ? ['premium', 'lossRatio'] : []), ...(has('claims') ? ['openClaims', 'settleDays'] : []), ...(has('fraud') ? ['fraudAlerts'] : [])].slice(0, 4);
-    res.json({
-      kpis: ids.map((m) => ({ label: MEASURES[m].label, unit: MEASURES[m].unit, value: MEASURES[m].fn(c, p) })),
-      oldest: has('claims') ? c.filter(isOpen).sort((a, b) => a.date.localeCompare(b.date)).slice(0, 5).map(({ id, date, lob, branch, status, amount }) => ({ id, date, lob, branch, status, amount })) : [],
-    });
   });
 
   // ---- VDA ----
@@ -117,22 +112,9 @@ export function createApp({ dataFile } = {}) {
     const q = text(req.body.question);
     if (!q) throw new QueryError('Type a question first.');
     const g = store.guard(q);
-    store.log(req.user, 'Ask NLQ', g.masked, g.blocked ? 'Blocked' : 'Allowed');
+    store.log(req.user, 'Ask Copilot', g.masked, g.blocked ? 'Blocked' : 'Allowed');
     if (g.blocked) return res.json({ understood: false, denied: true, answer: `This request was stopped for security reasons (${g.rules.join(', ')}).` });
     res.json(ask(g.masked, req.scope, req.role.content));
-  });
-  const measuresFor = (req) => Object.entries(MEASURES).filter(([id]) => canMeasure(req.role.content, id));
-  app.get('/api/vda/workbench', need('analytics'), (req, res) => res.json({
-    measures: measuresFor(req).map(([id, m]) => ({ id, label: m.label })), dimensions: Object.entries(DIMENSIONS).filter(([id]) => canGroup(req.role.content, id)).map(([id, d]) => ({ id, label: d.label, values: d.values })),
-    prep: PREP_OPTIONS,
-  }));
-  app.post('/api/vda/workbench/query', need('analytics'), (req, res) => {
-    const { by, measure, filters, prep } = req.body;
-    if (!measuresFor(req).some(([id]) => id === measure)) throw new QueryError('Choose a measure available to your role.');
-    if (!canGroup(req.role.content, by) || filters?.tpa && !canGroup(req.role.content, 'tpa')) throw new QueryError('Your role does not include TPA data.');
-    const out = table({ by, measures: [measure], filters: filters && typeof filters === 'object' ? filters : {}, prep }, req.scope);
-    store.log(req.user, 'Run analysis', `${MEASURES[measure].label} by ${DIMENSIONS[by].label}`);
-    res.json(out);
   });
 
   // ---- AI platform ----
@@ -142,15 +124,16 @@ export function createApp({ dataFile } = {}) {
     const a = AGENTS.find((x) => x.id === req.params.id);
     if (!a || !req.role.content.includes(a.needs)) return deny(req, res, `Agent: ${a?.label || 'unknown'}`);
     const out = runAgent(a.id, req.scope, can(req, 'personal'));
-    const run = { id: store.nextId('R'), userId: req.user.id, agent: a.label, at: new Date().toISOString(), state: out.action ? 'Waiting for approval' : 'Complete', ...out };
+    const run = { id: store.nextId('R'), userId: req.user.id, by: req.user.name, agent: a.label, at: new Date().toISOString(), state: out.action ? WAITING : 'Complete', ...out };
     store.runs.unshift(run); store.runs.length = Math.min(store.runs.length, 100);
     store.log(req.user, 'Run agent', a.label); res.json(publicRun(run));
   });
   app.post('/api/ai/runs/:id/decision', need('agents'), needFn('approve'), (req, res) => {
-    const run = store.runs.find((r) => r.id === req.params.id && r.userId === req.user.id);
+    const run = store.runs.find((r) => r.id === req.params.id && (r.userId === req.user.id || req.role.id === 'super'));
     if (!run) return res.status(404).json({ error: 'Run not found.' });
-    if (run.state !== 'Waiting for approval') return res.status(409).json({ error: 'This run has already been decided.' });
+    if (run.state !== WAITING) return res.status(409).json({ error: 'This run has already been decided.' });
     run.state = req.body.approve === true ? 'Approved' : 'Rejected';
+    run.decidedBy = req.user.name;
     store.log(req.user, `${run.state} agent action`, `${run.agent}: ${run.action}`); res.json(publicRun(run));
   });
   app.get('/api/ai/workbench', need('aiworkbench'), (req, res) => res.json({ models: store.models, features: FEATURES.map(({ id, label }) => ({ id, label })) }));
@@ -169,11 +152,11 @@ export function createApp({ dataFile } = {}) {
   });
 
   // ---- User & Access Management ----
-  const adminState = () => ({ users: store.users.map(({ password, ...u }) => ({ ...u, hasLogin: !!password })), roles: store.roles, modules: MODULES, functions: FUNCTIONS, content: CONTENT, audit: store.audit });
+  const adminState = () => ({ users: store.users.map(({ password, ...u }) => ({ ...u, hasLogin: !!password })), roles: store.roles, modules: MODULES.filter((m) => m.id !== 'approvals'), functions: FUNCTIONS, content: CONTENT, waiting: store.requests.filter((r) => r.status === WAITING && r.userId).map((r) => r.userId), audit: store.audit });
   /** The screens do not ask for a data scope: a user keeps the one they have, and a new Data User sees all data. */
   const place = (role, b, u) => {
     if (b.place === undefined && u?.role === role.id) return {};
-    const none = { branch: undefined, tpa: undefined, allData: undefined };
+    const none = { branch: null, tpa: null, allData: null };
     if (role.scope !== 'pick') return none;
     if (b.place === undefined || b.place === ALL_DATA) return { ...none, allData: true };
     const kind = ['branch', 'tpa'].find((k) => DIMENSIONS[k].values.includes(b.place));
@@ -181,51 +164,102 @@ export function createApp({ dataFile } = {}) {
     return { ...none, [kind]: b.place };
   };
   app.get('/api/admin', need('access'), (req, res) => res.json(adminState()));
-  const freeUsername = (username, id) => { if (store.users.some((u) => u.username === username && u.id !== id)) throw new QueryError(`The username "${username}" is already in use.`); };
+  const roleLabel = (id) => store.roles.find((r) => r.id === id)?.label;
+  const freeUsername = (username, userId, requestId) => {
+    if (store.users.some((u) => u.username === username && u.id !== userId)) throw new QueryError(`The username "${username}" is already in use.`);
+    if (store.requests.some((r) => r.status === WAITING && r.next?.username === username && r.id !== requestId && (!userId || r.userId !== userId))) throw new QueryError(`The username "${username}" is already in a request waiting for approval.`);
+  };
+  /** Things may have changed since a request was made, so this runs again when it is approved. Returns the user to change. */
+  const checkChange = ({ kind, userId, next }, requestId) => {
+    const u = store.users.find((x) => x.id === userId);
+    if (kind !== 'Add user' && !u) throw new QueryError('This user no longer exists.');
+    if (next?.username) freeUsername(next.username, userId, requestId);
+    return u;
+  };
+  const describe = ({ kind, next }, u) => {
+    if (kind === 'Delete user') return [{ label: 'Username', from: u.username || 'None' }, { label: 'Role', from: roleLabel(u.role) }];
+    const show = { name: String, username: String, role: roleLabel, active: (v) => (v ? 'Active' : 'Suspended') };
+    return [['name', 'Name'], ['username', 'Username'], ['role', 'Role'], ...(u ? [['active', 'Status']] : [])].filter(([k]) => k in next).map(([k, label]) => ({ label, ...(u && { from: u[k] == null ? 'None' : show[k](u[k]) }), to: show[k](next[k]) })).concat(next.password ? [{ label: 'Password', to: 'New password' }] : []);
+  };
+  const applyChange = (change, u, by, token) => {
+    const { kind, next } = change;
+    if (kind === 'Add user') { store.users.push({ id: `u${randomBytes(5).toString('hex')}`, ...next }); store.log(by, 'Add user', `${next.name} (${next.username}): ${roleLabel(next.role)}`); }
+    else if (kind === 'Delete user') { endAccess(u); store.failures.delete(u.username); store.users.splice(store.users.indexOf(u), 1); store.log(by, 'Delete user', u.username ? `${u.name} (${u.username})` : u.name); }
+    else {
+      const name = next.name || u.name, first = !u.password;
+      if (next.name) store.log(by, 'Edit user', `Name: ${u.name} to ${next.name}`);
+      if (next.username && !first) { store.failures.delete(u.username); store.log(by, 'Edit user', `${name}: username ${u.username} to ${next.username}`); }
+      if (['role', 'branch', 'tpa', 'allData'].some((k) => k in next)) store.log(by, 'Change role', `${name}: ${roleLabel(next.role || u.role)}`);
+      Object.assign(u, next);
+      if (next.password) { store.failures.delete(u.username); endAccess(u, token); store.log(by, first ? 'Create credentials' : 'Reset password', `${u.name} (${u.username})`); }
+      if ('active' in next) { if (!u.active) endAccess(u); store.log(by, u.active ? 'Activate user' : 'Suspend user', u.name); }
+    }
+  };
+  /** The super user's changes apply at once. Everyone else's become a request for the super user. */
+  const submit = (req, res, change) => {
+    const u = checkChange(change);
+    if (req.role.id === 'super') { applyChange(change, u, req.user, req.token); store.save(); return res.json(adminState()); }
+    if (u?.role === 'super') throw new QueryError('Only a super user can change this account.');
+    if (u && store.requests.some((r) => r.status === WAITING && r.userId === u.id)) throw new QueryError(`A request for ${u.name} is already waiting for approval.`);
+    store.requests.unshift({ id: `q${randomBytes(5).toString('hex')}`, at: new Date().toISOString(), by: req.user.name, ...change, user: u?.name || change.next.name, changes: describe(change, u), status: WAITING });
+    let done = 0; store.requests = store.requests.filter((r) => r.status === WAITING || ++done <= 200);
+    store.save(); store.log(req.user, 'Request approval', `${change.kind}: ${store.requests[0].user}`); res.json({ ...adminState(), sent: true });
+  };
   app.post('/api/admin/users', need('access'), async (req, res) => {
     const role = store.roles.find((r) => r.id === req.body.role), name = text(req.body.name, 60);
     if (!name || !role) throw new QueryError('Enter a name and choose a role.');
-    const where = place(role, req.body), { username, password } = readCredentials(req.body), hashed = await hash(password);
-    freeUsername(username);
-    store.users.push({ id: `u${randomBytes(5).toString('hex')}`, name, role: role.id, active: true, ...where, username, password: hashed });
-    store.save(); store.log(req.user, 'Add user', `${name} (${username}): ${role.label}`); res.json(adminState());
+    const where = place(role, req.body), { username, password } = readCredentials(req.body);
+    submit(req, res, { kind: 'Add user', next: { name, role: role.id, active: true, ...where, username, password: await hash(password) } });
   });
   app.patch('/api/admin/users/:id', need('access'), async (req, res) => {
-    const u = store.users.find((x) => x.id === req.params.id);
-    if (!u) return res.status(404).json({ error: 'User not found.' });
-    const b = req.body, own = u.id === req.user.id;
-    if (own && (typeof b.active === 'boolean' || b.role)) throw new QueryError('You cannot change your own access.');
+    const find = () => store.users.find((x) => x.id === req.params.id), b = req.body;
+    if (!find()) return res.status(404).json({ error: 'User not found.' });
     // Check everything first, so a refused edit changes nothing. Hash before the checks, as it is the only wait.
-    const next = {}, first = !u.password, password = 'password' in b ? await hash(readCredentials({ username: u.username, ...b }).password) : undefined;
+    const password = 'password' in b ? await hash(readCredentials({ username: find().username, ...b }).password) : undefined, u = find(), next = {};
+    if (!u) return res.status(404).json({ error: 'User not found.' });
     if ('name' in b) { next.name = text(b.name, 60); if (!next.name) throw new QueryError('Enter a name.'); }
     if ('username' in b) {
       if (!u.password && !password) throw new QueryError('Enter a password too, so this user can log in.');
-      next.username = readUsername(b); freeUsername(next.username, u.id);
+      next.username = readUsername(b);
     }
     const role = b.role && store.roles.find((r) => r.id === b.role);
     if (b.role && !role) throw new QueryError('Unknown role.');
     if (role) Object.assign(next, { role: role.id }, place(role, b, u));
-    const changed = (k) => k in next && next[k] !== u[k], old = u.name;
-    if (changed('name')) store.log(req.user, 'Edit user', `Name: ${old} to ${next.name}`);
-    if (changed('username') && !first) { store.failures.delete(u.username); store.log(req.user, 'Edit user', `${next.name || old}: username ${u.username} to ${next.username}`); }
-    if (['role', 'branch', 'tpa', 'allData'].some(changed)) store.log(req.user, 'Change role', `${next.name || old}: ${role.label}${b.place ? `, ${b.place}` : ''}`);
-    Object.assign(u, next);
-    if (password) { u.password = password; store.failures.delete(u.username); endAccess(u, req.token); store.log(req.user, first ? 'Create credentials' : 'Reset password', `${u.name} (${u.username})`); }
-    if (typeof b.active === 'boolean') { u.active = b.active; store.log(req.user, u.active ? 'Activate user' : 'Deactivate user', u.name); }
-    store.save(); res.json(adminState());
+    if (typeof b.active === 'boolean') next.active = b.active;
+    for (const k of Object.keys(next)) if ((next[k] ?? null) === (u[k] ?? null)) delete next[k];
+    if (u.id === req.user.id && ('active' in next || 'role' in next)) throw new QueryError('You cannot change your own access.');
+    if (password) next.password = password;
+    if (!Object.keys(next).length) throw new QueryError('Nothing has been changed yet.');
+    const onlyStatus = Object.keys(next).join() === 'active';
+    submit(req, res, { kind: !onlyStatus ? 'Modify user' : next.active ? 'Activate user' : 'Suspend user', userId: u.id, next });
   });
   app.delete('/api/admin/users/:id', need('access'), (req, res) => {
-    const u = store.users.find((x) => x.id === req.params.id);
-    if (!u) return res.status(404).json({ error: 'User not found.' });
-    if (u.id === req.user.id) throw new QueryError('You cannot delete your own account.');
-    endAccess(u); store.failures.delete(u.username);
-    store.users.splice(store.users.indexOf(u), 1);
-    store.save(); store.log(req.user, 'Delete user', u.username ? `${u.name} (${u.username})` : u.name); res.json(adminState());
+    if (!store.users.some((x) => x.id === req.params.id)) return res.status(404).json({ error: 'User not found.' });
+    if (req.params.id === req.user.id) throw new QueryError('You cannot delete your own account.');
+    submit(req, res, { kind: 'Delete user', userId: req.params.id });
+  });
+
+  // ---- Approval requests: the administrator asks, the super user decides ----
+  const approvals = () => ({ requests: store.requests.map(({ next, userId, ...r }) => r), runs: store.runs.filter((r) => r.action).map(({ id, at, by, agent, action, summary, state, decidedBy }) => ({ id, at, by, agent, action, summary, decidedBy, status: state })) });
+  app.get('/api/approvals', need('approvals'), (req, res) => res.json(approvals()));
+  app.post('/api/approvals/:id', need('approvals'), (req, res) => {
+    if (req.role.id !== 'super') return deny(req, res, 'Approve a user request');
+    const r = store.requests.find((x) => x.id === req.params.id);
+    if (!r) return res.status(404).json({ error: 'Request not found.' });
+    if (r.status !== WAITING) return res.status(409).json({ error: 'This request has already been decided.' });
+    if (typeof req.body.approve !== 'boolean') throw new QueryError('Choose approve or reject.');
+    const u = req.body.approve && checkChange(r, r.id);
+    store.log(req.user, `${req.body.approve ? 'Approve' : 'Reject'} request`, `${r.kind}: ${r.user}, asked by ${r.by}`);
+    if (req.body.approve) applyChange(r, u, req.user, req.token);
+    delete r.next; // the password hash is no longer needed here
+    Object.assign(r, { status: req.body.approve ? 'Complete' : 'Rejected', decidedBy: req.user.name, decidedAt: new Date().toISOString() });
+    store.save(); res.json(approvals());
   });
   app.patch('/api/admin/roles/:id', need('access'), (req, res) => {
     const role = store.roles.find((r) => r.id === req.params.id), { kind, item, on } = req.body;
     const list = { modules: MODULES, functions: FUNCTIONS, content: CONTENT }[kind], x = list?.find((m) => m.id === item);
-    if (!role || !x || typeof on !== 'boolean') throw new QueryError('Invalid role change.');
+    if (role?.id === 'super') throw new QueryError('The Super User always has full access.');
+    if (!role || !x || item === 'approvals' || typeof on !== 'boolean') throw new QueryError('Invalid role change.');
     if (role.id === req.role.id && item === 'access' && !on) throw new QueryError('You cannot remove access management from your own role.');
     role[kind] = on ? [...new Set([...role[kind], item])] : role[kind].filter((m) => m !== item);
     store.save(); store.log(req.user, on ? 'Grant permission' : 'Remove permission', `${role.label}: ${x.label}`); res.json(adminState());
