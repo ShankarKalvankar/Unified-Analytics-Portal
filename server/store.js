@@ -58,6 +58,9 @@ function createSessions(file) {
   const save = () => { if (file) write(file, Object.fromEntries(list)); };
   return {
     get: (token) => list.get(key(token)),
+    /** For database storage: sessions are listed and restored by the hash of their token. */
+    entries: () => [...list].filter(live),
+    restore(hashed, s) { list.set(hashed, s); },
     set(token, s) { list = new Map([...list].filter(live)).set(key(token), s); save(); },
     delete(token) { if (list.delete(key(token))) save(); },
     /** Ends all sessions of a user, except the one with the token to keep. */

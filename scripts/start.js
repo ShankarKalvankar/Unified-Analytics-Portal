@@ -20,7 +20,7 @@ if (major < 20 || (major === 20 && minor < 19) || (major === 22 && minor < 12) |
 const running = await page();
 if (running?.includes('OICL')) { console.log(`The portal is already running: ${url}`); open(); process.exit(0); }
 if (running !== null) stop(`Another program is using ${url}. Close it, then run npm start again.`);
-if (!existsSync('node_modules/vite') || !existsSync('node_modules/express')) { console.log('First run: installing packages. This needs internet.'); run('npm install --no-audit --no-fund', 'Installing the packages failed. Check the internet connection and run npm start again.'); }
+if (!existsSync('node_modules/vite') || !existsSync('node_modules/express') || !existsSync('node_modules/pg')) { console.log('First run: installing packages. This needs internet.'); run('npm install --no-audit --no-fund', 'Installing the packages failed. Check the internet connection and run npm start again.'); }
 const built = 'client/dist/index.html';
 if (!existsSync(built) || Math.max(...['client/src', 'client/public', 'client/index.html', 'client/vite.config.js', 'package-lock.json'].map(newest)) > statSync(built).mtimeMs) { console.log('Preparing the screens...'); run('npm run build', 'Preparing the screens failed. See the message above.'); }
 

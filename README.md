@@ -27,6 +27,11 @@ Only the administrator and the super user can sign in at first. The other sample
 - Five wrong passwords lock an account for 5 minutes. Resetting its password unlocks it.
 - Administrator password lost: stop the portal, delete `data/access.json`, and start again. This removes every account you created.
 
+## PostgreSQL storage
+Set `DATABASE_URL` in the environment or in a `.env` file to keep everything in PostgreSQL: users, roles, approval requests, sign-ins, audit trail, agent runs and models. Tables are created on the first start, and an empty database is filled from `data/access.json` if it exists. From then on the database is used and the JSON file is ignored, so the notes above about that file and about activity clearing on restart no longer apply.
+
+To reset a lost administrator password, stop the portal, empty the tables (`TRUNCATE users, roles, requests, sessions`) and remove `data/access.json` so old accounts are not imported again. Run one portal per database. To run the database test, set `TEST_DATABASE_URL` to an empty, disposable database.
+
 ## Suggested walkthrough
 1. **Any user**: the sidebar shows only the sections of their role. Opening Reports, Dashboards, Copilot, AI Agent Studio or AI Workbench shows "Redirecting to ...".
 2. **Administrator**: add, modify, suspend or delete a user. It goes for approval.
@@ -50,13 +55,14 @@ The role-to-module mapping is a proposal to confirm with OICL. The Administrator
 
 ## What is simulated
 - **Reports, Dashboards, Copilot, AI Agent Studio and AI Workbench** show only "Redirecting to ...". Each will open another system once it is connected.
-- **Sign-in** checks real passwords, but there is no HTTPS and no MFA, so the server accepts connections from this computer only. Do not host it as it is.
+- **Sign-in** checks real passwords, but there is no HTTPS and no MFA, so the server accepts connections from this computer only, unless `HOST=0.0.0.0` is set in the environment or in `.env`. Do that only behind a firewall that limits who can connect, and change the default passwords first.
 - **Sample data**: the server still has fictional data and sample APIs for the five sections, but no screen shows them.
 
 ## Code
 - `server/app.js`: API and access checks
 - `server/auth.js`: password hashing and credential rules
 - `server/store.js`: roles, users, audit trail and checks on AI questions
+- `server/db.js`: PostgreSQL storage
 - `server/data.js`, `engine.js`: sample data and calculations
 - `server/nlq.js`, `ai.js`, `content.js`: stand-ins for VDA and the AI platform
 - `client/src/`: React interface

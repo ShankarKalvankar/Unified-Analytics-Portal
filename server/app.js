@@ -11,12 +11,26 @@ import { AGENTS, FEATURES, runAgent, train } from './ai.js';
 const ALL_DATA = 'All data';
 const SESSION_MS = 8 * 3600 * 1000, LOCK_MS = 5 * 60 * 1000, MAX_FAILURES = 5;
 const text = (v, max = 300) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
-/** Without a dataFile, accounts live in memory only (used by the tests). */
-export function createApp({ dataFile } = {}) {
-  const app = express(), store = createStore(dataFile);
+/** Pass a store (database), or a dataFile. Without either, accounts live in memory only (used by the tests). */
+export function createApp({ dataFile, store = createStore(dataFile) } = {}) {
+  const app = express();
   app.disable('x-powered-by');
   app.use(express.json({ limit: '50kb' }));
   app.use('/api', (req, res, next) => { req.body ??= {}; res.set('Cache-Control', 'no-store'); next(); });
+  // With a database, a reply is held back until the changes behind it are saved.
+  if (store.flush) app.use('/api', (req, res, next) => {
+    const send = res.send.bind(res);
+    res.send = (body) => {
+      res.send = send;
+      store.flush().then(() => send(body), (err) => {
+        console.error(`Could not save to the database: ${err.message}`);
+        res.status(500).type('json');
+        send(JSON.stringify({ error: 'The change could not be saved. Please try again.' }));
+      });
+      return res;
+    };
+    next();
+  });
 
   // ---- Sign-in: username and password (a live system would use AD / SSO / ZTNA and MFA) ----
   const startSession = (user) => {
